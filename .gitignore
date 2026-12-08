@@ -1,0 +1,12 @@
+# Secrets and local keys
+*.env
+.streamlit/secrets.toml
+
+# Environment-specific Streamlit agent skill symlinks
+.agents/
+.claude/
+
+# Python and notebook artifacts
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
