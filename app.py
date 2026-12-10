@@ -2,9 +2,11 @@ import json
 import os
 import random
 import re
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
 import streamlit as st
+import streamlit.components.v1 as components
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
@@ -173,7 +175,7 @@ def check_reply(facts, messages, reply):
     return {"ok": True}  # unreadable checker output should not block the student
 
 
-def get_checked_reply(problem, expected, facts, messages, reveal_allowed, max_attempts=3):
+def get_checked_reply(problem, expected, facts, messages, reveal_allowed, check=True, max_attempts=3):
     """Return (reply, verified). Regenerate with feedback if the code or the checker finds a problem."""
     attempt_messages = list(messages)
     reply = ""
@@ -181,8 +183,10 @@ def get_checked_reply(problem, expected, facts, messages, reveal_allowed, max_at
         reply = ask_model(TUTOR_PROMPT, attempt_messages)
         if not reveal_allowed and reveals_answer(problem, expected, reply):
             verdict = {"ok": False, "issue": "the reply states the final answer, which is not allowed yet."}
-        else:
+        elif check:
             verdict = check_reply(facts, messages, reply)
+        else:
+            verdict = {"ok": True}
         if verdict["ok"]:
             return reply, True
         issue = verdict.get("issue", "the maths is incorrect")
@@ -216,6 +220,7 @@ def init_state():
         "tutor": None,       # verified answer, hint count and facts for the current problem
         "finished": False,
         "questions": [],
+        "answers": [],       # verified answers for the practice questions
         "asked": [],         # questions generated this session, used to avoid repeats
         "q_index": 0,
         "stars": 0,
@@ -231,6 +236,7 @@ def go_home():
     st.session_state.display = []
     st.session_state.tutor = None
     st.session_state.questions = []
+    st.session_state.answers = []
     st.session_state.finished = False
     st.session_state.q_index = 0
     st.session_state.mode = "home"
@@ -248,16 +254,24 @@ def restore(snap):
         st.session_state[key] = value
 
 
-def tutor_turn():
+def tutor_turn(check=True):
     t = st.session_state.tutor
     reply, verified = get_checked_reply(t["problem"], t["expected"], t["facts"],
-                                        st.session_state.history, t["reveal_allowed"])
+                                        st.session_state.history, t["reveal_allowed"], check=check)
     st.session_state.history.append({"role": "assistant", "content": reply})
     st.session_state.display.append({"role": "assistant", "content": reply.strip(), "verified": verified})
 
 
-def start_session(problem):
-    expected = solve_problem(problem)
+def solve_many(problems):
+    """Solve several problems at once, so later practice questions are ready in time."""
+    get_client()  # create the cached client in the main thread first
+    with ThreadPoolExecutor(max_workers=len(problems)) as pool:
+        return list(pool.map(solve_problem, problems))
+
+
+def start_session(problem, expected=None):
+    if expected is None:
+        expected = solve_problem(problem)
     if expected is None:
         raise RuntimeError("could not verify the answer")
     st.session_state.tutor = {
@@ -272,7 +286,7 @@ def start_session(problem):
     ]
     st.session_state.display = []
     st.session_state.finished = False
-    tutor_turn()
+    tutor_turn(check=False)  # the opening message only presents the problem, so skip the checker
 
 
 def handle_answer(answer):
@@ -304,6 +318,22 @@ def handle_answer(answer):
     tutor_turn()
 
 
+def focus_answer_box(nonce):
+    """Put the cursor in the answer bar after each tutor turn. The nonce forces the script to re-run."""
+    components.html(
+        f"""<script>
+        // turn {nonce}
+        let tries = 0;
+        const timer = setInterval(() => {{
+            const box = window.parent.document.querySelector('[data-testid="stChatInput"] textarea');
+            if (box) {{ box.focus(); clearInterval(timer); }}
+            if (++tries > 50) clearInterval(timer);
+        }}, 100);
+        </script>""",
+        height=0,
+    )
+
+
 def render_chat(show_progress=False):
     if show_progress:
         index = st.session_state.q_index
@@ -314,6 +344,8 @@ def render_chat(show_progress=False):
         "Type your answer here... ✏️",
         disabled=st.session_state.finished,
     )
+    if not st.session_state.finished:
+        focus_answer_box(len(st.session_state.display))
     if answer and answer.strip():
         snap = snapshot()
         try:
@@ -422,8 +454,9 @@ def practice_screen():
             try:
                 with st.spinner("Preparing your questions... ✏️"):
                     st.session_state.questions = generate_questions(topic.strip(), level)
+                    st.session_state.answers = solve_many(st.session_state.questions)
                     st.session_state.q_index = 0
-                    start_session(st.session_state.questions[0])
+                    start_session(st.session_state.questions[0], st.session_state.answers[0])
                 st.rerun()
             except (json.JSONDecodeError, ValueError) as e:
                 print(f"Question generation error: {e}")
@@ -444,7 +477,7 @@ def practice_screen():
                 st.session_state.q_index = index + 1
                 try:
                     with st.spinner("Loading next question... 📘"):
-                        start_session(st.session_state.questions[index + 1])
+                        start_session(st.session_state.questions[index + 1], st.session_state.answers[index + 1])
                     st.rerun()
                 except Exception as e:
                     print(f"Tutor error: {e}")
@@ -454,6 +487,7 @@ def practice_screen():
             st.success(f"🏆 Amazing! You finished all 3 questions! You're now a {badge_for(st.session_state.solved)}")
             if st.button("Practise again 🔁"):
                 st.session_state.questions = []
+                st.session_state.answers = []
                 st.session_state.history = []
                 st.session_state.display = []
                 st.session_state.tutor = None
