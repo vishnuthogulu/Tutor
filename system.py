@@ -19,7 +19,7 @@ load_dotenv()
 console = Console()
 
 MODEL = "claude-haiku-4-5-20251001"
-CRITIC_MODEL = MODEL  # a stronger model here gives a more independent check
+CRITIC_MODEL = "claude-sonnet-5-5"  # solver, answer judge and reply checker: correctness matters most here
 SESSION_END = "[SESSION_END]"  # kept only so it can be stripped if a model emits it
 MAX_HINTS = 3
 asked_questions = []  # questions generated this session, used to avoid repeats
@@ -55,11 +55,14 @@ def ask_model(system, messages, max_tokens=500, model=MODEL):
 
 
 def parse_json(text):
-    text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return None
+    """Read the JSON object from a reply, even if the model wrote some text around it."""
+    candidates = re.findall(r"\{[^{}]*\}", text)
+    for candidate in reversed(candidates):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 def solve_problem(problem, attempts=2):

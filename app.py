@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 MODEL = "claude-haiku-4-5-20251001"
-CRITIC_MODEL = MODEL  # a stronger model here gives a more independent check
+CRITIC_MODEL = "claude-sonnet-5-5"  # solver, answer judge and reply checker: correctness matters most here
 MAX_HINTS = 3
 STARS_PER_QUESTION = 10
 
@@ -126,11 +126,14 @@ def ask_model(system, messages, max_tokens=500, model=MODEL):
 
 
 def parse_json(text):
-    text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return None
+    """Read the JSON object from a reply, even if the model wrote some text around it."""
+    candidates = re.findall(r"\{[^{}]*\}", text)
+    for candidate in reversed(candidates):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 def solve_problem(problem, attempts=2):
@@ -143,18 +146,39 @@ def solve_problem(problem, attempts=2):
     return None
 
 
-def answers_match(expected, student):
-    """Compare numerically in code; fall back to a model judge for text or expressions."""
+NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:/\d+)?")
+
+
+def single_number(text):
+    """Return the value if the text holds exactly one number, otherwise None."""
+    found = NUMBER.findall(text.replace(",", ""))
+    if len(found) != 1:
+        return None
     try:
-        return Fraction(expected.replace(",", "")) == Fraction(student.replace(",", "").strip())
+        return Fraction(found[0])
     except (ValueError, ZeroDivisionError):
-        pass
-    if expected.strip().lower() == student.strip().lower():
-        return True
+        return None
+
+
+@st.cache_data(show_spinner=False)
+def judge_equivalent(expected, student):
+    """Model judge for answers that aren't plain numbers. Cached so the same answer always gets the same verdict."""
     data = parse_json(ask_model(JUDGE_PROMPT,
                                 [{"role": "user", "content": f"Correct answer: {expected}\nStudent answer: {student}"}],
                                 max_tokens=50, model=CRITIC_MODEL))
     return isinstance(data, dict) and data.get("correct") is True
+
+
+def answers_match(expected, student):
+    """Numbers are compared in code. Only non-numeric answers go to the judge, and its verdicts are cached."""
+    e, s = single_number(expected), single_number(student)
+    if e is not None and s is not None:
+        return e == s
+    if e is not None and single_number(student) is None and not re.search(r"[A-Za-z]", student):
+        return False  # a bare non-number such as "?" or "--" is not an answer
+    if expected.strip().lower() == student.strip().lower():
+        return True
+    return judge_equivalent(expected, student.strip())
 
 
 def reveals_answer(problem, expected, reply):
@@ -294,7 +318,9 @@ def handle_answer(answer):
     st.session_state.display.append({"role": "user", "content": answer})
 
     # The code decides whether the answer is right and how many hints remain.
-    if answers_match(t["expected"], answer):
+    is_correct = answers_match(t["expected"], answer)
+    print(f"GRADING problem={t['problem']!r} expected={t['expected']!r} student={answer!r} correct={is_correct}")
+    if is_correct:
         status = f"Student's latest answer ({answer}) is CORRECT."
         t["reveal_allowed"] = True
         control = f"My answer is {answer}. It is correct. Congratulate me briefly."
