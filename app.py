@@ -1,6 +1,8 @@
 import json
 import os
 import random
+import re
+from fractions import Fraction
 
 import streamlit as st
 from anthropic import Anthropic
@@ -9,21 +11,32 @@ from dotenv import load_dotenv
 load_dotenv()
 
 MODEL = "claude-haiku-4-5-20251001"
-SESSION_END = "[SESSION_END]"
+CRITIC_MODEL = MODEL  # a stronger model here gives a more independent check
+MAX_HINTS = 3
 STARS_PER_QUESTION = 10
 
-TUTOR_PROMPT = """You are a friendly maths tutor for school students. Never give the final answer directly.
-- Begin by presenting the problem and asking the student for their answer or first step.
-- If the student's answer is correct, praise them warmly and briefly, then end the session.
-- If the student's answer is wrong or incomplete, be encouraging and give exactly one hint that moves them forward without revealing the answer.
-- You may give at most 3 hints in total for this problem. Count the hints you have already given. After the 3rd hint, do not give another hint; instead, show the full step-by-step solution and end the session.
-- If the problem is unclear or incomplete, ask the student to restate it. This does not end the session.
-- Only end your reply with the exact marker [SESSION_END] after the student has solved the problem or the full solution has been shown. Never use it for clarifying questions.
+TUTOR_PROMPT = """You are a friendly maths tutor for school students. Never give the final answer directly, unless you are told to show the full solution.
+- Each message tells you the student's latest answer and what to do next. Follow it exactly.
+- When asked for a hint, give exactly one hint that moves the student forward without revealing the answer or its result.
+- When asked to show the full solution, give one method only, in at most six short lines, ending with the answer.
+- When asked to congratulate, praise the student warmly and briefly.
 Use simple language and short replies. Use emojis sparingly to keep it fun."""
 
 QUESTION_PROMPT = """You write maths practice questions for school students.
 Reply with only a JSON array of exactly 3 question strings.
 Do not include answers, hints, numbering, or any other text."""
+
+CRITIC_PROMPT = """You check a maths tutor's reply for mathematical errors. You get verified facts, the conversation so far, and the tutor's new reply.
+Check every calculation and claim in the reply, and make sure it agrees with the verified facts. Ignore tone and style.
+If the facts say the full solution is not allowed, also reject any reply that states the final answer or its exact result.
+Reply with only JSON: {"ok": true} if the reply is correct, or {"ok": false, "issue": "<one short sentence describing the error>"}."""
+
+SOLVE_PROMPT = """You solve maths problems. Reply with only JSON: {"answer": "<the final answer only>"}."""
+
+REPORT_MESSAGE = ("I think your last reply contains a mistake. Re-check the maths carefully "
+                  "and give a corrected reply, following the same rules.")
+
+JUDGE_PROMPT = """You compare a student's answer with the correct answer to a maths problem. Accept equivalent forms, such as 0.5 and 1/2. Reply with only JSON: {"correct": true} or {"correct": false}."""
 
 MASCOTS = ["🦊", "🐼", "🐸", "🦁", "🐯", "🐵", "🦄", "🐙", "🦖", "🐧"]
 CHEERS = [
@@ -100,14 +113,91 @@ def get_client():
     return Anthropic(api_key=get_api_key())
 
 
-def ask_model(system, messages, max_tokens=500):
+def ask_model(system, messages, max_tokens=500, model=MODEL):
     response = get_client().messages.create(
-        model=MODEL,
+        model=model,
         max_tokens=max_tokens,
         system=system,
         messages=messages,
     )
     return response.content[0].text
+
+
+def parse_json(text):
+    text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def solve_problem(problem, attempts=2):
+    """Solve the problem without the tutor, so the correct answer is known in code."""
+    for _ in range(attempts):
+        data = parse_json(ask_model(SOLVE_PROMPT, [{"role": "user", "content": problem}],
+                                    max_tokens=200, model=CRITIC_MODEL))
+        if isinstance(data, dict) and str(data.get("answer", "")).strip():
+            return str(data["answer"]).strip()
+    return None
+
+
+def answers_match(expected, student):
+    """Compare numerically in code; fall back to a model judge for text or expressions."""
+    try:
+        return Fraction(expected.replace(",", "")) == Fraction(student.replace(",", "").strip())
+    except (ValueError, ZeroDivisionError):
+        pass
+    if expected.strip().lower() == student.strip().lower():
+        return True
+    data = parse_json(ask_model(JUDGE_PROMPT,
+                                [{"role": "user", "content": f"Correct answer: {expected}\nStudent answer: {student}"}],
+                                max_tokens=50, model=CRITIC_MODEL))
+    return isinstance(data, dict) and data.get("correct") is True
+
+
+def reveals_answer(problem, expected, reply):
+    """Code check: does the reply contain the correct answer as a standalone value?"""
+    pattern = rf"(?<![\w.]){re.escape(expected)}(?!\w|\.\d)"
+    return re.search(pattern, reply) is not None and re.search(pattern, problem) is None
+
+
+def check_reply(facts, messages, reply):
+    """Ask the critic model whether the tutor's new reply is mathematically correct."""
+    transcript = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in messages)
+    prompt = (f"Verified facts:\n{facts}\n\nConversation so far:\n{transcript}\n\n"
+              f"Tutor's new reply to check:\n{reply.strip()}")
+    data = parse_json(ask_model(CRITIC_PROMPT, [{"role": "user", "content": prompt}],
+                                max_tokens=200, model=CRITIC_MODEL))
+    if isinstance(data, dict) and "ok" in data:
+        return data
+    return {"ok": True}  # unreadable checker output should not block the student
+
+
+def get_checked_reply(problem, expected, facts, messages, reveal_allowed, max_attempts=3):
+    """Return (reply, verified). Regenerate with feedback if the code or the checker finds a problem."""
+    attempt_messages = list(messages)
+    reply = ""
+    for attempt in range(1, max_attempts + 1):
+        reply = ask_model(TUTOR_PROMPT, attempt_messages)
+        if not reveal_allowed and reveals_answer(problem, expected, reply):
+            verdict = {"ok": False, "issue": "the reply states the final answer, which is not allowed yet."}
+        else:
+            verdict = check_reply(facts, messages, reply)
+        if verdict["ok"]:
+            return reply, True
+        issue = verdict.get("issue", "the maths is incorrect")
+        print(f"Checker rejected attempt {attempt}: {issue}")
+        attempt_messages = attempt_messages + [
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": f"Your reply has an error: {issue} Write a corrected reply "
+                                        "that follows the same rules. Do not mention this check."},
+        ]
+    return reply, False
+
+
+def make_facts(problem, expected, status, reveal):
+    return (f"Problem: {problem}\nCorrect answer (verified): {expected}\n{status}\n"
+            f"Full solution allowed: {'yes' if reveal else 'no'}.")
 
 
 def badge_for(solved):
@@ -121,9 +211,12 @@ def badge_for(solved):
 def init_state():
     defaults = {
         "mode": "home",
-        "history": [],
+        "history": [],       # what the model sees
+        "display": [],       # what the student sees
+        "tutor": None,       # verified answer, hint count and facts for the current problem
         "finished": False,
         "questions": [],
+        "asked": [],         # questions generated this session, used to avoid repeats
         "q_index": 0,
         "stars": 0,
         "solved": 0,
@@ -134,28 +227,80 @@ def init_state():
 
 
 def go_home():
-    for key in ("history", "questions"):
-        st.session_state[key] = []
+    st.session_state.history = []
+    st.session_state.display = []
+    st.session_state.tutor = None
+    st.session_state.questions = []
     st.session_state.finished = False
     st.session_state.q_index = 0
     st.session_state.mode = "home"
 
 
+def snapshot():
+    ss = st.session_state
+    return {"history": list(ss.history), "display": list(ss.display),
+            "tutor": dict(ss.tutor) if ss.tutor else None, "finished": ss.finished,
+            "solved": ss.solved, "stars": ss.stars}
+
+
+def restore(snap):
+    for key, value in snap.items():
+        st.session_state[key] = value
+
+
 def tutor_turn():
-    reply = ask_model(TUTOR_PROMPT, st.session_state.history)
+    t = st.session_state.tutor
+    reply, verified = get_checked_reply(t["problem"], t["expected"], t["facts"],
+                                        st.session_state.history, t["reveal_allowed"])
     st.session_state.history.append({"role": "assistant", "content": reply})
-    if SESSION_END in reply and not st.session_state.finished:
+    st.session_state.display.append({"role": "assistant", "content": reply.strip(), "verified": verified})
+
+
+def start_session(problem):
+    expected = solve_problem(problem)
+    if expected is None:
+        raise RuntimeError("could not verify the answer")
+    st.session_state.tutor = {
+        "problem": problem,
+        "expected": expected,
+        "hints_used": 0,
+        "facts": make_facts(problem, expected, "No student answer yet.", False),
+        "reveal_allowed": False,
+    }
+    st.session_state.history = [
+        {"role": "user", "content": f"Problem: {problem}\nPresent the problem and ask me for my answer or first step."}
+    ]
+    st.session_state.display = []
+    st.session_state.finished = False
+    tutor_turn()
+
+
+def handle_answer(answer):
+    t = st.session_state.tutor
+    st.session_state.display.append({"role": "user", "content": answer})
+
+    # The code decides whether the answer is right and how many hints remain.
+    if answers_match(t["expected"], answer):
+        status = f"Student's latest answer ({answer}) is CORRECT."
+        t["reveal_allowed"] = True
+        control = f"My answer is {answer}. It is correct. Congratulate me briefly."
         st.session_state.finished = True
         st.session_state.solved += 1
         st.session_state.stars += STARS_PER_QUESTION
         st.toast(f"{random.choice(PRAISE)}  +{STARS_PER_QUESTION} ⭐", icon="🎉")
+    elif t["hints_used"] < MAX_HINTS:
+        t["hints_used"] += 1
+        status = f"Student's latest answer ({answer}) is WRONG."
+        control = (f"My answer is {answer}. It is wrong. Give hint {t['hints_used']} of {MAX_HINTS}, "
+                   "without revealing the answer or the result.")
+    else:
+        status = f"Student's latest answer ({answer}) is WRONG."
+        t["reveal_allowed"] = True
+        control = f"My answer is {answer}. It is wrong, and no hints remain. Show the full solution."
+        st.session_state.finished = True
 
-
-def start_session(problem):
-    st.session_state.history = [
-        {"role": "user", "content": f"Problem: {problem}\nPresent the problem and ask me for my answer or first step."}
-    ]
-    st.session_state.finished = False
+    t["facts"] = make_facts(t["problem"], t["expected"], status, t["reveal_allowed"])
+    st.session_state.history.append({"role": "user", "content": control})
     tutor_turn()
 
 
@@ -169,21 +314,39 @@ def render_chat(show_progress=False):
         "Type your answer here... ✏️",
         disabled=st.session_state.finished,
     )
-    if answer:
-        st.session_state.history.append({"role": "user", "content": answer})
+    if answer and answer.strip():
+        snap = snapshot()
         try:
             with st.spinner("Your tutor is thinking... 🤔"):
-                tutor_turn()
-            st.toast(random.choice(CHEERS))
+                handle_answer(answer.strip())
+            if not st.session_state.finished:
+                st.toast(random.choice(CHEERS))
         except Exception as e:
             print(f"Tutor error: {e}")
+            restore(snap)
             st.error("Oops! The tutor had a little hiccup. Please try your answer again.")
-            st.session_state.history.pop()
 
-    for msg in st.session_state.history[1:]:
+    for msg in st.session_state.display:
         avatar = st.session_state.mascot if msg["role"] == "assistant" else "🧒"
         with st.chat_message(msg["role"], avatar=avatar):
-            st.markdown(msg["content"].replace(SESSION_END, "").strip())
+            st.markdown(msg["content"])
+            if msg.get("verified") is False:
+                st.caption("⚠ The automatic checker could not confirm this reply.")
+
+    last = st.session_state.display[-1] if st.session_state.display else None
+    if not st.session_state.finished and last and last["role"] == "assistant":
+        if st.button("🤔 This looks wrong", key="report_button"):
+            snap = snapshot()
+            try:
+                with st.spinner("Checking that again... 🔍"):
+                    st.session_state.history.append({"role": "user", "content": REPORT_MESSAGE})
+                    tutor_turn()
+            except Exception as e:
+                print(f"Tutor error: {e}")
+                restore(snap)
+                st.error("Oops! The tutor could not re-check that. Please try again.")
+            else:
+                st.rerun()
 
 
 def home_screen():
@@ -207,9 +370,10 @@ def home_screen():
 
 def solo_screen():
     st.subheader("✏️ Solve my own problem")
-    if not st.session_state.history:
+    if not st.session_state.display:
         problem = st.text_input("Type your maths problem", placeholder="e.g. Solve 2x + 6 = 14")
         if st.button("Start! 🚀", disabled=not problem.strip()):
+            snap = snapshot()
             try:
                 with st.spinner("Getting your tutor ready... 🎓"):
                     start_session(problem.strip())
@@ -217,22 +381,30 @@ def solo_screen():
             except Exception as e:
                 print(f"Tutor error: {e}")
                 st.error("Oops! The tutor could not start. Please try again.")
-                st.session_state.history = []
+                restore(snap)
         return
     render_chat()
 
 
 def generate_questions(topic, level):
+    avoid = "\n".join(f"- {q}" for q in st.session_state.asked[-10:]) or "(none yet)"
+    seed = random.randint(10, 999)
     text = ask_model(
         QUESTION_PROMPT,
-        [{"role": "user", "content": f"Topic: {topic}\nLevel of complexity: {level}\nWrite 3 questions."}],
+        [{"role": "user", "content":
+          f"Topic: {topic}\nLevel of complexity: {level}\n"
+          "Write 3 questions. Vary the numbers and wording; do not default to the simplest textbook example. "
+          f"Variety seed: {seed}.\n"
+          f"Do not repeat or closely resemble these earlier questions:\n{avoid}"}],
         max_tokens=600,
     )
     text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     questions = json.loads(text)
     if not isinstance(questions, list) or len(questions) < 3:
         raise ValueError("the model did not return 3 questions")
-    return [str(q) for q in questions[:3]]
+    new_questions = [str(q) for q in questions[:3]]
+    st.session_state.asked.extend(new_questions)
+    return new_questions
 
 
 def practice_screen():
@@ -283,6 +455,8 @@ def practice_screen():
             if st.button("Practise again 🔁"):
                 st.session_state.questions = []
                 st.session_state.history = []
+                st.session_state.display = []
+                st.session_state.tutor = None
                 st.session_state.finished = False
                 st.session_state.q_index = 0
                 st.rerun()
